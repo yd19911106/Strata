@@ -731,6 +731,9 @@ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaSt
 }
 static int g_gguf_iq_experts = 0;
 void set_gguf_iq_experts(bool on) { g_gguf_iq_experts = on ? 1 : 0; }
+// host copy of the current MoE layer's expert codes: selects the sm_75 IMMA prefill path (iqexp)
+static int g_iq_host_c1 = 0, g_iq_host_c2 = 0;
+void set_iq_host_codes(int c1, int c2) { g_iq_host_c1 = (c1 >= 32 && c1 <= 46) ? c1 : 0; g_iq_host_c2 = (c2 >= 32 && c2 <= 46) ? c2 : 0; }
 
 #if defined(STRATA_USE_HIP)
 #include "ncx_hip_iq_repack.cuh"

@@ -3253,7 +3253,8 @@ void Engine::setup_experts() {
     promo_pending.assign(n_moe_layers, 0);
     for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
     slot_promo_gen.assign((size_t)tier.nslots, 0);
-    if (early_on && !peer) {
+    static const bool peer_early_alloc = !std::getenv("NCX_PEER_EARLY") || std::atoi(std::getenv("NCX_PEER_EARLY")) != 0;
+    if (early_on && (!peer || (peer_early_alloc && !tier.full))) {
         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
         h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
@@ -4391,8 +4392,14 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     }
 #endif
     ncx::set_expert_rows(T);
+    ncx::set_iq_host_codes(h_tab_meta[(size_t)base_g].c1, h_tab_meta[(size_t)base_g].c2);
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
 }
+
+static bool g_dhost = std::getenv("NCX_DHOST") != nullptr;
+static double g_dh_acc[8] = {};
+static double g_dh_sync = 0, g_dh_cpu = 0;
+static long g_dh_n = 0;
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
@@ -4410,7 +4417,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.tmp_scratch.clear();
         if (!pp.cjobs.empty()) {
-            cpool->wait();
+            { double _s = g_dhost ? now_s() : 0; cpool->wait(); if (g_dhost && T <= 8) g_dh_cpu += now_s() - _s; }
             if (cpu_mapped && T <= 8) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
@@ -4420,7 +4427,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
             }
         }
-        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+        if (!peer) ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
         pp.active = false;
         return;
     }
@@ -4436,7 +4443,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (decode_like) {
             tab_flush(l.moe_slot);
         }
-        pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
+        static const bool peer_early = !std::getenv("NCX_PEER_EARLY") || std::atoi(std::getenv("NCX_PEER_EARLY")) != 0;
+        pp.early = early_on && d_tab_all && decode_like && (!peer || peer_early) && taps_dir.empty() && !sub_cb;
         CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
         if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
@@ -4447,6 +4455,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (hip_kick && phase == 1) (void)cudaStreamQuery(st);
 #endif
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
+            ncx::set_iq_host_codes(h_tab_meta[(size_t)(l.moe_slot * NEXP)].c1, h_tab_meta[(size_t)(l.moe_slot * NEXP)].c2);
 #if defined(STRATA_USE_HIP)
             if (pack.is_gguf) {
                 const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
@@ -4461,9 +4470,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
             return;
         }
-        CK(cudaEventSynchronize(ev_ids));
+        { double _s = g_dhost ? now_s() : 0; CK(cudaEventSynchronize(ev_ids)); if (g_dhost && T <= 8) g_dh_sync += now_s() - _s; }
     } else {
-        CK(cudaEventSynchronize(ev_ids));
+        { double _s = g_dhost ? now_s() : 0; CK(cudaEventSynchronize(ev_ids)); if (g_dhost && T <= 8) g_dh_sync += now_s() - _s; }
     }
     const double ht_b = prof ? now_s() : 0;
     const int base_g = l.moe_slot * NEXP;
@@ -4830,7 +4839,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
     if (!cjobs.empty()) {
-        cpool->wait();
+        { double _s = g_dhost ? now_s() : 0; cpool->wait(); if (g_dhost && T <= 8) g_dh_cpu += now_s() - _s; }
         if (cpu_mapped && T <= 8) {
             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
             ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);
@@ -5163,6 +5172,7 @@ void Engine::forward(const int* ids, int T) {
     const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
     auto run_layer = [&](Layer& l) {
         hts(0);
+        double dht0 = g_dhost ? now_s() : 0, dht1 = 0, dht2 = 0, dht3 = 0, dht4 = 0;
         sh_early_done = false;
         normed_ready = false;
         ffn_in_ready = false;
@@ -5171,6 +5181,8 @@ void Engine::forward(const int* ids, int T) {
         const bool ov = l.ffn == 2 && l.mixer && acfg.shortcut_overlap && st2 && T <= 8 && !prof && !sub_cb && !peer && ((!tier.full && !direct_pin_ok) || overlap_in_graphs);
         const bool defer_pool = l.ffn == 2 && !tier.full && !direct_pin_ok && pool_overlap && !ov && (T <= 8 || (pp_defer && pp_cls_ok("NCX_PP_DEFER") && (std::getenv("NCX_PP_DEFER") || (double)arch.vram_bytes >= 7.5 * 1073741824.0))) && taps_dir.empty() && !sub_cb && !peer;
         const bool spec_tail = spec_on && ov && !tier.full && !direct_pin_ok && early_on && d_tab_all && taps_dir.empty();
+        static const bool peer_early_sw = !std::getenv("NCX_PEER_EARLY") || std::atoi(std::getenv("NCX_PEER_EARLY")) != 0;
+        static const bool peer_early_split = peer_early_sw && (!std::getenv("NCX_PEER_EARLY_SPLIT") || std::atoi(std::getenv("NCX_PEER_EARLY_SPLIT")) != 0);
         const bool fuse_mix_ffn = use_wstep && l.mixer != 0 && ((ov && sh_early_on) || (!ov && (l.ffn == 1 || l.ffn == 2)));
         // sp-trunk: L2 warm-up of the next layer's weights on a side stream (decode only), joined at the end of this layer
         const bool pfw = use_pf && T == 1 && !prof && !sub_cb && !peer;
@@ -5289,9 +5301,18 @@ void Engine::forward(const int* ids, int T) {
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
             else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
+                dht1 = g_dhost ? now_s() : 0;
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
-                if (!tier.full) run_moe_pool(l, T);
+                dht2 = g_dhost ? now_s() : 0;
+                if (!tier.full) {
+                    // peer_pf_split: prefill issues only the ids D2H + expert prep here; the host-side classification and the expert
+                    // launches happen after the mixer / shared expert kernels are queued (phase 3 in the shared-expert block below),
+                    // so the GPU0 stream never idles while the host classifies the 10*T pairs.
+                    if (T > 8 || peer_early_split) run_moe_pool(l, T, 1);
+                    else run_moe_pool(l, T);
+                }
                 else peer->run_local(l.moe_slot, T, d_topk_ids, d_latent, CLAMP, d_e8p, xs, st);
+                dht3 = g_dhost ? now_s() : 0;
             } else if (tier.full || direct_pin_ok) {
                 static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes only (wrong tokens): 1 = no routed experts, 2 = no LM head
                 if (!(dbg_skip & 1)) {
@@ -5365,12 +5386,24 @@ void Engine::forward(const int* ids, int T) {
             hts(3);
         } else if (l.ffn == 2) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
+            pmark("sh_in");
             if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            pmark("sh_w1");
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
+            pmark("sh_w2");
             hts(3);
+            if (peer && !tier.full && T > 8 && !defer_pool) {  // peer_pf_split: ids are ready, classify + launch this card's expert groups now
+                run_moe_pool(l, T, 3);
+                pmark("moe_experts");
+            }
+            if (peer && !tier.full && T <= 8 && peer_early_split && !defer_pool) {
+                run_moe_pool(l, T, 3);
+                run_moe_pool(l, T, 2);
+                pmark("moe_experts");
+            }
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
                 hts(4);
@@ -5382,9 +5415,12 @@ void Engine::forward(const int* ids, int T) {
                 pmark("moe_norm_up");
             }
             if (peer) {
+                dht4 = g_dhost ? now_s() : 0;
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
+                pmark("peer_fin");
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
                 bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                pmark("norm_up");
                 if (sub_cb && peer_pool) {
                     sub_cb("latent", d_latent, (size_t)T * LAT * 2);
                     sub_cb("zroute", d_zroute, (size_t)T * LAT * 2);
@@ -5404,6 +5440,20 @@ void Engine::forward(const int* ids, int T) {
         if (sub_cb && l.ffn == 2) sub_cb("shared_out", d_shared_out, (size_t)T * H * 2);
         if (ov) tl(l, 3);
         if (pfw) pf_pending = true;
+        if (g_dhost && T <= 8 && l.ffn == 2) {
+            const double te = now_s();
+            if (!dht1) dht1 = te;
+            g_dh_acc[0] += dht1 - dht0;
+            g_dh_acc[1] += dht2 - dht1;
+            g_dh_acc[2] += dht3 - dht2;
+            g_dh_acc[3] += (dht4 ? dht4 : te) - dht3;
+            g_dh_acc[4] += te - (dht4 ? dht4 : te);
+            if (++g_dh_n % 256 == 0) {
+                std::fprintf(stderr, "[dhost] MoE layer host us avg over %ld: pre_router %.1f, dispatch %.1f, moe_pool %.1f (sync_wait %.1f, cpool_wait %.1f), mixer+shared %.1f, finish+tail %.1f, sum %.1f\n", g_dh_n,
+                    1e6 * g_dh_acc[0] / g_dh_n, 1e6 * g_dh_acc[1] / g_dh_n, 1e6 * g_dh_acc[2] / g_dh_n, 1e6 * g_dh_sync / g_dh_n, 1e6 * g_dh_cpu / g_dh_n,
+                    1e6 * g_dh_acc[3] / g_dh_n, 1e6 * g_dh_acc[4] / g_dh_n, 1e6 * (g_dh_acc[0] + g_dh_acc[1] + g_dh_acc[2] + g_dh_acc[3] + g_dh_acc[4]) / g_dh_n);
+            }
+        }
     };
     // T <= graph_max_t decode in FULL or direct-mapped pinned RAM mode: position-independent runs of layers (everything
     // except DSA layers, whose kernels take KV position) are captured once as graphs and replayed with one launch per run.
