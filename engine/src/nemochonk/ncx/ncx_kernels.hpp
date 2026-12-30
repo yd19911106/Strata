@@ -152,6 +152,10 @@ void launch_topk_det_fast(const float* scores, int stride, int32_t* topk_out, in
 bool launch_mqa_prefill_whole_row(const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
                                   const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
                                   int pos_start, int T, int n_heads, int sm_ver, cudaStream_t st);
+// build38: dense causal MQA prefill (tensor cores through cuBLAS fp16; returns the number of leading tokens handled)
+int launch_mqa_prefill_dense(void* cublas_handle, const __nv_bfloat16* q, const __nv_bfloat16* k_cache, const __nv_bfloat16* v_cache,
+                             const int32_t* sparse_idx, int topk, __nv_bfloat16* out,
+                             int pos_start, int T, int n_heads, cudaStream_t st);
 bool reserve_gdp_halo(int T);  // pre-allocate GDP halo buffers before any stream capture (#11047)
 void launch_gdp_prefill_fused(__nv_bfloat16* d_fused, __nv_bfloat16* q_conv, __nv_bfloat16* k_conv, __nv_bfloat16* v_conv,
                               const __nv_bfloat16* conv_w, const float* A_log, const float* dt_bias,
@@ -249,6 +253,7 @@ void launch_filter_logits_batch(const float* logits, int n_rows, int vocab, floa
 
 // GSQ-RCO GGUF IQ* / Q4_K / Q8_0 / R4 kernels
 void set_gguf_iq_experts(bool on);
+void set_iq_host_codes(int c1, int c2);
 void set_iq_dedup(bool on);
 void prealloc_verify_scratch();
 #if defined(STRATA_USE_HIP)
@@ -275,7 +280,6 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
                         __nv_bfloat16* dst, int T, cudaStream_t st);
-
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 struct KvHotCacheMeta;
 void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
@@ -285,4 +289,16 @@ void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_in
                          int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
                          int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
                          int res_cells, int sink_slots, cudaStream_t st);
+// build39: GDP prefill recurrence v2 (precomputed k/q normalization + 16-lane scan) and check helper
+void launch_gdp_rec2(const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,
+                     const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                     const float* A_log, const float* dt_bias, float* ssm_state, __nv_bfloat16* out,
+                     float* scr, int T, int n_heads, int dv, float decay_lb, bool prebaked, cudaStream_t st);
+void launch_gdp_rec2_prep(const __nv_bfloat16* q, const __nv_bfloat16* k,
+                          const __nv_bfloat16* decay_raw, const __nv_bfloat16* beta_raw,
+                          const float* A_log, const float* dt_bias, float* scr,
+                          int T, int n_heads, float decay_lb, bool prebaked, cudaStream_t st);
+void launch_gdp_rec2_scan(const __nv_bfloat16* v, const float* scr, float* ssm_state, __nv_bfloat16* out,
+                          int T, int n_heads, int dv, cudaStream_t st);
+void launch_gdp_cmp(const __nv_bfloat16* a, const __nv_bfloat16* b, int n, float* stats, cudaStream_t st);
 }  // namespace ncx
