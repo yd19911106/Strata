@@ -137,6 +137,7 @@ private:
     float *d_sum1_ = nullptr, *h_wts_ = nullptr;
     bool inited_ = false;
     size_t sz_ids_ = 0, sz_lat_ = 0, sz_y_ = 0;
+    std::vector<uint8_t> lc1_, lc2_;  // per MoE slot expert codes (host copy, selects the sm_75 TC prefill path)
 };
 
 }  // namespace ncx

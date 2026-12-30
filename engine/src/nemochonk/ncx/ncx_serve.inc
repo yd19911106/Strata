@@ -1285,6 +1285,13 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         const char* finish = "length";
         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
         const double tg0 = now_s();
+        if (e.prof) {
+            e.pflush();
+            const int pfn = std::max(1, (int)(o - reused));
+            std::fprintf(stderr, "[prof] serve prefill %d tokens (per token):\n", (int)(o - reused));
+            e.pprint(pfn);
+            e.pacc.clear();
+        }
         unsigned long long pred_drafted = 0, pred_accepted = 0, look_drafted = 0, look_accepted = 0;
         unsigned long long mtp_drafted = 0, mtp_accepted = 0, mtp_used = 0, mtp_cycles = 0, mtp_emitted = 0;
         unsigned long long wide_cycles = 0;
@@ -1419,6 +1426,12 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
+        if (e.prof) {
+            e.pflush();
+            std::fprintf(stderr, "[prof] decode %d tokens (%.1f ms total, per token):\n", gen_cnt, tg_ms);
+            e.pprint(std::max(1, gen_cnt));
+            e.pacc.clear();
+        }
         add_ckpt(mtp_live && have_prev);  // end of generation (covers the prompt and every token fed back)
         // DONE ... <expert_hits> <expert_lookups> <pred_drafted> <pred_accepted>  (the two last fields: tokens proposed from the request's
         // `predict=` ids and how many of them the target accepted; history-lookup drafts are counted on stderr)
