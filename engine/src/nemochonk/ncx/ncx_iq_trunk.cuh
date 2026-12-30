@@ -450,26 +450,119 @@ template <int CODE> __host__ __device__ constexpr int iq_sbb_bytes() {
            (CODE == DC_IQ4_XS) ? 136 : (CODE == DC_Q4_K) ? 144 : (CODE == DC_Q8_0) ? 272 : 144;
 }
 
+// Wide-load decoder: identical result to iq_decode_lane, but reads the 8-byte qs chunk with one 64-bit load
+// (IQ4_XS) and the d/min header with one 32-bit load (Q4_K). Superblock bases are 8-byte aligned for both
+// codecs (SBB 136/144, row stride nsb*SBB), so these widenings are always safe.
+template <int CODE>
+__device__ __forceinline__ void iq_decode_lane_wide(const uint8_t* __restrict__ sb, int lane, IqLaneW& out) {
+    if constexpr (CODE == DC_IQ4_XS) {
+        const int ib  = lane >> 2;
+        const int sub = lane & 3;
+        out.s1 = 0.0f; out.is0 = 0; out.is1 = 0;
+        const uint32_t hdr = *reinterpret_cast<const uint32_t*>(sb);
+        const float d = iq_fp16(static_cast<uint16_t>(hdr));
+        const uint16_t sch = static_cast<uint16_t>(hdr >> 16);
+        const uint8_t scl = sb[4 + (ib >> 1)];
+        const int ls = static_cast<int>(((scl >> (4 * (ib & 1))) & 0x0Fu) | (((sch >> (2 * ib)) & 3u) << 4));
+        out.s0 = d * static_cast<float>(ls - 32);
+        const uint2 q = *reinterpret_cast<const uint2*>(sb + 8 + ib * 16 + (sub & 1) * 8);
+        const uint32_t u0 = q.x, u1 = q.y;
+        const uint32_t t0 = (sub < 2) ? (u0 & 0x0F0F0F0Fu) : ((u0 >> 4) & 0x0F0F0F0Fu);
+        const uint32_t t1 = (sub < 2) ? (u1 & 0x0F0F0F0Fu) : ((u1 >> 4) & 0x0F0F0F0Fu);
+        const uint32_t p0 = (t0 | (t0 >> 4)) & 0x00FF00FFu;
+        const uint32_t p1 = (t1 | (t1 >> 4)) & 0x00FF00FFu;
+        out.w0 = static_cast<int>(iq4nl_decode_nib4((p0 & 0xFFu) | (p0 >> 8)));
+        out.w1 = static_cast<int>(iq4nl_decode_nib4((p1 & 0xFFu) | (p1 >> 8)));
+    } else if constexpr (CODE == DC_Q4_K) {
+        const int ib  = lane >> 2;
+        const int sub = lane & 3;
+        out.is0 = 0; out.is1 = 0;
+        const uint32_t hdr = *reinterpret_cast<const uint32_t*>(sb);
+        const float d = iq_fp16(static_cast<uint16_t>(hdr));
+        const float dmin = iq_fp16(static_cast<uint16_t>(hdr >> 16));
+        uint8_t sc = 0, mn = 0;
+        iq_k4_sc_min(ib, sb + 4, sc, mn);
+        out.s0 = d * static_cast<float>(sc);
+        out.s1 = (sub == 0) ? (dmin * static_cast<float>(mn)) : 0.0f;
+        const uint2 q = *reinterpret_cast<const uint2*>(sb + 16 + ((ib >> 1) << 5) + sub * 8);
+        const uint32_t u0 = q.x, u1 = q.y;
+        out.w0 = static_cast<int>((ib & 1) ? ((u0 >> 4) & 0x0F0F0F0Fu) : (u0 & 0x0F0F0F0Fu));
+        out.w1 = static_cast<int>((ib & 1) ? ((u1 >> 4) & 0x0F0F0F0Fu) : (u1 & 0x0F0F0F0Fu));
+    } else {
+        iq_decode_lane<CODE>(sb, lane, out);
+    }
+}
+
+// Two-row dot: same arithmetic as two calls of iq_lane_dot_q8, sharing the activation loads (x int2 + xd float2)
+// and the int8 weight multiplies stay independent so both rows' dp4a chains interleave.
+template <int CODE>
+__device__ __forceinline__ void iq_lane_dot_q8_pair(const IqLaneW& wA, const IqLaneW& wB,
+                                                    const int8_t* __restrict__ xq_sb, const float2* __restrict__ xd_sb,
+                                                    int lane, float& oA, float& oB) {
+    const int ib  = lane >> 2;
+    const int sub = lane & 3;
+    const float2 xd = xd_sb[ib];
+    if constexpr (CODE >= DC_R4_IQ3S_32 && CODE <= DC_R4_IQ1_16) {
+        const int x0 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + sub * 4);
+        const int x1 = *reinterpret_cast<const int*>(xq_sb + ib * 32 + 16 + sub * 4);
+        if constexpr (CODE == DC_R4_IQ2_16 || CODE == DC_R4_IQ1_16) {
+            const int dA0 = __dp4a(wA.w0, x0, 0), dA1 = __dp4a(wA.w1, x1, 0);
+            const int dB0 = __dp4a(wB.w0, x0, 0), dB1 = __dp4a(wB.w1, x1, 0);
+            oA = iq_i2f_fast(wA.is0 * dA0 + wA.is1 * dA1) * (wA.s0 * xd.x);
+            oB = iq_i2f_fast(wB.is0 * dB0 + wB.is1 * dB1) * (wB.s0 * xd.x);
+        } else {
+            int sA = __dp4a(wA.w0, x0, 0x4B400000);
+            int sB = __dp4a(wB.w0, x0, 0x4B400000);
+            sA = __dp4a(wA.w1, x1, sA);
+            sB = __dp4a(wB.w1, x1, sB);
+            oA = (__uint_as_float(static_cast<uint32_t>(sA)) - 12582912.0f) * (wA.s0 * xd.x);
+            oB = (__uint_as_float(static_cast<uint32_t>(sB)) - 12582912.0f) * (wB.s0 * xd.x);
+        }
+    } else {
+        const int2 x01 = *reinterpret_cast<const int2*>(xq_sb + lane * 8);
+        int sA = __dp4a(wA.w0, x01.x, 0x4B400000);
+        int sB = __dp4a(wB.w0, x01.x, 0x4B400000);
+        sA = __dp4a(wA.w1, x01.y, sA);
+        sB = __dp4a(wB.w1, x01.y, sB);
+        float dotA = (__uint_as_float(static_cast<uint32_t>(sA)) - 12582912.0f) * (wA.s0 * xd.x);
+        float dotB = (__uint_as_float(static_cast<uint32_t>(sB)) - 12582912.0f) * (wB.s0 * xd.x);
+        if constexpr (CODE == DC_Q4_K) {
+            dotA = fmaf(-wA.s1, xd.y, dotA);
+            dotB = fmaf(-wB.s1, xd.y, dotB);
+        }
+        oA = dotA;
+        oB = dotB;
+    }
+}
+
+// Two adjacent rows per warp, one shared activation tile per block: each row keeps its own superblock-order
+// accumulation (bit-identical to the single-row kernel); MT == M at every call site.
 template <int CODE, int MT>
-__device__ __forceinline__ void gdp_in_stream(const uint8_t* __restrict__ rowp, int nsb, int lane, int M,
-                                              const int8_t* __restrict__ sx, const float2* __restrict__ sd,
-                                              float (&acc)[MT]) {
+__device__ __forceinline__ void gdp_in_stream2(const uint8_t* __restrict__ base, int lrow, int nsb, int lane,
+                                               const int8_t* __restrict__ sx, const float2* __restrict__ sd,
+                                               float (&accA)[MT], float (&accB)[MT]) {
     constexpr int SBB = iq_sbb_bytes<CODE>();
+    const size_t rstride = (size_t)nsb * (size_t)SBB;
+    const uint8_t* rowA = base + (size_t)lrow * rstride;
+    const uint8_t* rowB = rowA + rstride;
     #pragma unroll 4
     for (int sb = 0; sb < nsb; ++sb) {
-        IqLaneW w;
-        iq_decode_lane<CODE>(rowp + (size_t)sb * (size_t)SBB, lane, w);
+        IqLaneW wA, wB;
+        iq_decode_lane_wide<CODE>(rowA + (size_t)sb * (size_t)SBB, lane, wA);
+        iq_decode_lane_wide<CODE>(rowB + (size_t)sb * (size_t)SBB, lane, wB);
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
-            if (m < M) acc[m] += iq_lane_dot_q8<CODE>(w, sx + (size_t)m * 3072 + sb * 256, sd + (size_t)m * 96 + sb * 8, lane);
+            float dA, dB;
+            iq_lane_dot_q8_pair<CODE>(wA, wB, sx + (size_t)m * 3072 + sb * 256, sd + (size_t)m * 96 + sb * 8, lane, dA, dB);
+            accA[m] += dA;
+            accB[m] += dB;
         }
     }
 }
 
 #define GDP_IN_STREAM_CASE(CC)                                                                                       \
     case CC: {                                                                                                       \
-        constexpr int sbb = iq_sbb_bytes<CC>();                                                                      \
-        gdp_in_stream<CC, MT>(base + (size_t)lrow * (size_t)nsb * (size_t)sbb, nsb, lane, M, &s_xq[0][0], &s_xd[0][0], acc); \
+        gdp_in_stream2<CC, MT>(base, lrow, nsb, lane, &s_xq[0][0], &s_xd[0][0], accA, accB);                         \
     } break;
 
 template <int MT>
@@ -484,6 +577,7 @@ __global__ void __launch_bounds__(256) k_gdp_in_iq6_fused_full(
     int M, int K, __nv_bfloat16* __restrict__ dst) {
     ncpdl::trigger();
     ncpdl::wait();
+    (void)M;
     const int tid  = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -491,41 +585,69 @@ __global__ void __launch_bounds__(256) k_gdp_in_iq6_fused_full(
     const int n012  = n01 + n2;
     const int n0123 = n012 + n3;
     const int ld_y  = n0123 + nd + nb;
-    const int g_row = blockIdx.x * 8 + warp;
+    const int gA = (blockIdx.x * 8 + warp) * 2;
+    const int gB = gA + 1;
 
-    if (blockIdx.x * 8 >= n0123) {
-        const int idx = g_row - n0123;
-        if (idx >= nd + nb) return;
-        const bool is_b = (idx >= nd);
-        const int r = is_b ? (idx - nd) : idx;
-        const __nv_bfloat16* wr = (is_b ? wb : wd) + (size_t)r * K;
-        float acc[MT];
+    __shared__ __align__(16) int8_t s_xq[MT][3072];
+    __shared__ __align__(16) float2 s_xd[MT][96];
+    {
+        const int v4 = K >> 4;
+        const int nb32 = K >> 5;
         #pragma unroll
-        for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+        for (int m = 0; m < MT; ++m) {
+            const int4* src = reinterpret_cast<const int4*>(xq + (size_t)m * K);
+            int4* dstq = reinterpret_cast<int4*>(&s_xq[m][0]);
+            for (int i = tid; i < v4; i += 256) dstq[i] = src[i];
+            for (int i = tid; i < nb32; i += 256) s_xd[m][i] = xd[(size_t)m * nb32 + i];
+        }
+    }
+    __syncthreads();
+    if (gA >= ld_y) return;
+
+    if (gA >= n0123) {
+        // BF16 decay + beta rows: two independent GEMV rows per warp, activations shared.
+        const int idxA = gA - n0123, idxB = gB - n0123;
+        const bool isA_b = (idxA >= nd);
+        const int rA = isA_b ? (idxA - nd) : idxA;
+        const __nv_bfloat16* wrA = (isA_b ? wb : wd) + (size_t)rA * K;
+        const bool isB_b = (idxB >= nd);
+        const int rB = isB_b ? (idxB - nd) : idxB;
+        const __nv_bfloat16* wrB = (isB_b ? wb : wd) + (size_t)rB * K;
+        float accA[MT], accB[MT];
+        #pragma unroll
+        for (int m = 0; m < MT; ++m) { accA[m] = 0.0f; accB[m] = 0.0f; }
         for (int c = lane * 4; c < K; c += 128) {
-            const uint2 wb4 = *reinterpret_cast<const uint2*>(wr + c);
-            const __nv_bfloat16* wp = reinterpret_cast<const __nv_bfloat16*>(&wb4);
-            const float wv0 = __bfloat162float(wp[0]), wv1 = __bfloat162float(wp[1]);
-            const float wv2 = __bfloat162float(wp[2]), wv3 = __bfloat162float(wp[3]);
+            const uint2 wbA = *reinterpret_cast<const uint2*>(wrA + c);
+            const __nv_bfloat16* wpA = reinterpret_cast<const __nv_bfloat16*>(&wbA);
+            const float wA0 = __bfloat162float(wpA[0]), wA1 = __bfloat162float(wpA[1]);
+            const float wA2 = __bfloat162float(wpA[2]), wA3 = __bfloat162float(wpA[3]);
+            const uint2 wbB = *reinterpret_cast<const uint2*>(wrB + c);
+            const __nv_bfloat16* wpB = reinterpret_cast<const __nv_bfloat16*>(&wbB);
+            const float wB0 = __bfloat162float(wpB[0]), wB1 = __bfloat162float(wpB[1]);
+            const float wB2 = __bfloat162float(wpB[2]), wB3 = __bfloat162float(wpB[3]);
             #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                if (m < M) {
-                    const uint2 xb = *reinterpret_cast<const uint2*>(x + (size_t)m * K + c);
-                    const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&xb);
-                    acc[m] = fmaf(wv0, __bfloat162float(xp[0]), acc[m]);
-                    acc[m] = fmaf(wv1, __bfloat162float(xp[1]), acc[m]);
-                    acc[m] = fmaf(wv2, __bfloat162float(xp[2]), acc[m]);
-                    acc[m] = fmaf(wv3, __bfloat162float(xp[3]), acc[m]);
-                }
+                const uint2 xb = *reinterpret_cast<const uint2*>(x + (size_t)m * K + c);
+                const __nv_bfloat16* xp = reinterpret_cast<const __nv_bfloat16*>(&xb);
+                const float xv0 = __bfloat162float(xp[0]), xv1 = __bfloat162float(xp[1]);
+                const float xv2 = __bfloat162float(xp[2]), xv3 = __bfloat162float(xp[3]);
+                accA[m] = fmaf(wA0, xv0, accA[m]); accA[m] = fmaf(wA1, xv1, accA[m]);
+                accA[m] = fmaf(wA2, xv2, accA[m]); accA[m] = fmaf(wA3, xv3, accA[m]);
+                accB[m] = fmaf(wB0, xv0, accB[m]); accB[m] = fmaf(wB1, xv1, accB[m]);
+                accB[m] = fmaf(wB2, xv2, accB[m]); accB[m] = fmaf(wB3, xv3, accB[m]);
             }
         }
         #pragma unroll
         for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                float v = acc[m];
-                #pragma unroll
-                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-                if (lane == 0) dst[(size_t)m * ld_y + g_row] = __float2bfloat16_rn(v);
+            float vA = accA[m], vB = accB[m];
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                vA += __shfl_xor_sync(0xffffffffu, vA, o);
+                vB += __shfl_xor_sync(0xffffffffu, vB, o);
+            }
+            if (lane == 0) {
+                dst[(size_t)m * ld_y + gA] = __float2bfloat16_rn(vA);
+                if (gB < ld_y) dst[(size_t)m * ld_y + gB] = __float2bfloat16_rn(vB);
             }
         }
         return;
@@ -534,34 +656,16 @@ __global__ void __launch_bounds__(256) k_gdp_in_iq6_fused_full(
     int code;
     const uint8_t* base;
     int lrow;
-    if (g_row < n0)        { code = c0; base = r0; lrow = g_row; }
-    else if (g_row < n01)  { code = c1; base = r1; lrow = g_row - n0; }
-    else if (g_row < n012) { code = c2; base = r2; lrow = g_row - n01; }
-    else                   { code = c3; base = r3; lrow = g_row - n012; }
+    if (gA < n0)        { code = c0; base = r0; lrow = gA; }
+    else if (gA < n01)  { code = c1; base = r1; lrow = gA - n0; }
+    else if (gA < n012) { code = c2; base = r2; lrow = gA - n01; }
+    else                { code = c3; base = r3; lrow = gA - n012; }
 
-    const int nsb  = K >> 8;
-    const int nb32 = K >> 5;
-
-    __shared__ __align__(16) int8_t s_xq[MT][3072];
-    __shared__ __align__(16) float2 s_xd[MT][96];
-
-    {
-        const int v4 = K >> 4;
-        #pragma unroll
-        for (int m = 0; m < MT; ++m) {
-            if (m < M) {
-                const int4* src = reinterpret_cast<const int4*>(xq + (size_t)m * K);
-                int4* dstq = reinterpret_cast<int4*>(&s_xq[m][0]);
-                for (int i = tid; i < v4; i += 256) dstq[i] = src[i];
-                for (int i = tid; i < nb32; i += 256) s_xd[m][i] = xd[(size_t)m * nb32 + i];
-            }
-        }
-    }
-    __syncthreads();
-
-    float acc[MT];
+    const int nsb = K >> 8;
+    float accA[MT], accB[MT];
     #pragma unroll
-    for (int m = 0; m < MT; ++m) acc[m] = 0.0f;
+    for (int m = 0; m < MT; ++m) { accA[m] = 0.0f; accB[m] = 0.0f; }
+
     switch (code) {
         GDP_IN_STREAM_CASE(DC_IQ1_S)
         GDP_IN_STREAM_CASE(DC_IQ1_M)
@@ -584,11 +688,15 @@ __global__ void __launch_bounds__(256) k_gdp_in_iq6_fused_full(
 
     #pragma unroll
     for (int m = 0; m < MT; ++m) {
-        if (m < M) {
-            float v = acc[m];
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-            if (lane == 0) dst[(size_t)m * ld_y + g_row] = __float2bfloat16_rn(v);
+        float vA = accA[m], vB = accB[m];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            vA += __shfl_xor_sync(0xffffffffu, vA, o);
+            vB += __shfl_xor_sync(0xffffffffu, vB, o);
+        }
+        if (lane == 0) {
+            dst[(size_t)m * ld_y + gA] = __float2bfloat16_rn(vA);
+            if (gB < ld_y) dst[(size_t)m * ld_y + gB] = __float2bfloat16_rn(vB);
         }
     }
 }
@@ -661,12 +769,13 @@ inline void launch_gdp_in_iq6_impl(
     if (can_fuse) {
         const dim3 grid((ld_y + 7) / 8);
         static const bool full_on = !std::getenv("NCX_IQ_FULL") || std::atoi(std::getenv("NCX_IQ_FULL")) != 0;
-        if (full_on && M <= 4 && K <= 3072) {
+        if (full_on && M <= 4 && K <= 3072 && (ld_y & 1) == 0) {
+            const dim3 grid2((ld_y + 15) / 16);  // 8 warps/CTA, 2 adjacent rows per warp
             ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, 0.0f, s.xq, s.xd);
-            if (M == 1)      ncpdl::launch(k_gdp_in_iq6_fused_full<1>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-            else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused_full<2>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-            else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused_full<3>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
-            else             ncpdl::launch(k_gdp_in_iq6_fused_full<4>, grid, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+            if (M == 1)      ncpdl::launch(k_gdp_in_iq6_fused_full<1>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+            else if (M == 2) ncpdl::launch(k_gdp_in_iq6_fused_full<2>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+            else if (M == 3) ncpdl::launch(k_gdp_in_iq6_fused_full<3>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
+            else             ncpdl::launch(k_gdp_in_iq6_fused_full<4>, grid2, dim3(256), 0, st, codes[0], raws[0], ns[0], codes[1], raws[1], ns[1], codes[2], raws[2], ns[2], codes[3], raws[3], ns[3], w_decay, n_decay, w_beta, n_beta, x, s.xq, s.xd, M, K, dst);
             return;
         }
         ncpdl::launch(k_iq_quant_act<false>, dim3(K / 128, M), dim3(32), 0, st, x, K, 0.0f, s.xq, s.xd);
