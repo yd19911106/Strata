@@ -2126,6 +2126,7 @@ static bool launch_topk_det_fast_mb_impl(const float* scores, int stride, int32_
     (void)scores; (void)stride; (void)topk_out; (void)pos_start; (void)T; (void)topk; (void)st;
     return false;
 #endif
+}
 
 // Split-KV + 16-slot shared staging variant for sm_75 (NCX_MQA_SPLIT: 0 = legacy portable kernel, 2 or 4 splits).
 // Each split walks a contiguous slice of the sparse topk list in ascending order with the same online-softmax
