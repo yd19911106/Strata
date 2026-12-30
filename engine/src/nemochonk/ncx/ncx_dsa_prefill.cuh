@@ -1237,5 +1237,91 @@ static bool launch_mqa_prefill_whole_row_impl(const __nv_bfloat16* q, const __nv
     return true;
 }
 
+
+// ---------------------------------------------------------------------------
+// build38: dense causal MQA prefill fast path (used with cuBLAS fp16 GEMMs).
+// Softmax rows: one block per (token, head) row, 256 threads, kv <= 4096 (<=16 elems/thread).
+__global__ void k_mqa_dense_kv_conv(const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
+                                    __half* __restrict__ kh, __half* __restrict__ vh, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        kh[i] = __float2half_rn(__bfloat162float(k[i]));
+        vh[i] = __float2half_rn(__bfloat162float(v[i]));
+    }
+}
+
+__global__ void k_mqa_dense_q_half(const __nv_bfloat16* __restrict__ q, __half* __restrict__ qh, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) qh[i] = __float2half_rn(__bfloat162float(q[i]) * 0.0625f);
+}
+
+__global__ void k_mqa_dense_mask_scatter(const int32_t* __restrict__ sparse, int t0, int nc, int topk, int kv,
+                                         uint8_t* __restrict__ mask) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= nc * topk) return;
+    const int tl = idx / topk;
+    const int j = idx - tl * topk;
+    const int p = sparse[(size_t)(t0 + tl) * topk + j];
+    if (p >= 0 && p < kv) mask[(size_t)tl * kv + p] = 1;
+}
+
+__global__ void __launch_bounds__(256, 4) k_mqa_dense_softmax(const float* __restrict__ S, int kv,
+                                                              const uint8_t* __restrict__ mask, int t0, int pos_start,
+                                                              int n_heads, __half* __restrict__ P) {
+    const int m = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int tl = m / n_heads;
+    const int t = t0 + tl;
+    const int valid = min(kv, pos_start + t + 1);
+    const uint8_t* mk = mask ? (mask + (size_t)tl * kv) : nullptr;
+    const float* srow = S + (size_t)m * kv;
+    __shared__ float sred[8];
+    float vals[16];
+    float mx = -3.402823466e+38f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int j = tid + k * 256;
+        float s = -3.402823466e+38f;
+        if (j < kv) {
+            if (j < valid && (!mk || mk[j])) s = srow[j];
+        }
+        vals[k] = s;
+        mx = fmaxf(mx, s);
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((tid & 31) == 0) sred[tid >> 5] = mx;
+    __syncthreads();
+    mx = sred[0];
+    for (int w = 1; w < 8; ++w) mx = fmaxf(mx, sred[w]);
+    float sum = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const float s = vals[k];
+        const float e = (s > -3.0e38f) ? expf(s - mx) : 0.0f;
+        vals[k] = e;
+        sum += e;
+    }
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    __syncthreads();
+    if ((tid & 31) == 0) sred[tid >> 5] = sum;
+    __syncthreads();
+    sum = sred[0];
+    for (int w = 1; w < 8; ++w) sum += sred[w];
+    const float inv = (sum > 0.0f) ? (1.0f / sum) : 0.0f;
+    __half* prow = P + (size_t)m * kv;
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        const int j = tid + k * 256;
+        if (j < kv) prow[j] = (vals[k] > 0.0f) ? __float2half_rn(vals[k] * inv) : __float2half_rn(0.0f);
+    }
+}
+
+__global__ void k_mqa_dense_out_bf16(const float* __restrict__ o, __nv_bfloat16* __restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __float2bfloat16_rn(o[i]);
+}
+
 }  // namespace dsapp
 }  // namespace ncx

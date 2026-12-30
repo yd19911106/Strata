@@ -7,8 +7,8 @@
 针对 Strata 原生 `nemochonk` 引擎运行 **GSQ-RCO-IQ3_S** 系列 GGUF 模型（实测模型：`NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`）时，在 **NVIDIA RTX 2080 Ti 及 GeForce 20 系（Turing, sm_75）** 上的速度优化。
 
 - 基线：`3cc82e5a4`（terminal v0.2.44 / engine 0.1.96）。
-- 改动范围：仅 `engine/src/nemochonk/` 下 **11 个文件，+1135 / -42 行**；不引入第三方 Tensor 库，不改模型权重格式，不改变输出数值语义。
-- 分支：`nemochonk-sm75-prefill-opt`；对应补丁：`x99_ncx_opt_build37.patch`。
+- 改动范围：仅 `engine/src/nemochonk/` 下 **11 个文件，+1606 / -47 行**；不引入第三方 Tensor 库，不改模型权重格式，输出数值语义不变（核心累加均为 fp32，新增项均经内核级数值校验，最大绝对误差在 bf16 输出 ULP 级）。
+- 分支：`nemochonk-sm75-prefill-opt`；对应补丁：`x99_ncx_opt_build40.patch`。
 
 ## 二、优化思路
 
@@ -18,7 +18,7 @@ Turing（sm_75）没有 BF16 / FP8 / INT4 Tensor Core，但具备**原生 INT8 T
 
 核心思路因此是：**把「IQ 在线解码」和「INT8 矩阵乘」融合进同一个 kernel**——权重只在寄存器/共享内存里现场解码一次，直接喂给 sm_75 的 IMMA；同时在 prefill 的注意力路径与 decode 的跨卡派发路径上分别削减重复计算和 CPU 同步点。
 
-### 2.2 五项主要改动
+### 2.2 七项主要改动
 
 | # | 改动 | 文件 | 思路 |
 |---|---|---|---|
@@ -27,6 +27,8 @@ Turing（sm_75）没有 BF16 / FP8 / INT4 Tensor Core，但具备**原生 INT8 T
 | 3 | **GDP 递推代数展开** | `nc_kernels.cu`（+127 行） | 将 GDP 状态递推中的小核与循环做代数等价展开，减少每 token 的 kernel 数与同步开销 |
 | 4 | **decode GEMV 快路径** | `ncx/ncx_iq_trunk.cuh` | 主干投影在 decode 的低 token 数场景走专用 GEMV 路径，避免矩阵乘 kernel 的空转开销 |
 | 5 | **peer_pool 设备端 early 专家直发** | `ncx/ncx_main.cu`、`ncx/ncx_peer.cu/.hpp` | 双卡 peer 模式下复用常驻专家表（`pp.early` / `d_tab_all`），让 GPU 侧提前启动常驻专家计算，主机只负责 mixer/共享专家与后续缺失专家，减少 `sync_wait` 等待；输出按同一 top-k 权重合并，数值完全一致 |
+| 6 | **DSA MQA prefill 稠密因果注意力（Tensor Core）** | `ncx/ncx_dsa_prefill.cuh`、`ncx/ncx_kernels.cu`、`ncx/ncx_main.cu`（build38，+190 行） | 对 `kv_len ≤ 4096` 的 token 用 cuBLAS fp16 Tensor Core（fp32 累加）执行 `S=Q·Kᵀ → softmax+稀疏掩码 → O=P·V`，把 indexer top-k 索引散列成 0/1 掩码保持稀疏语义精确等价；长上下文 prefill +12.4%，`NCX_MQA_DENSE=0` 回退 |
+| 7 | **GDP prefill 递推 v2（fp16 scratch）** | `ncx/ncx_kernels.cu`、`ncx/ncx_kernels.hpp`、`ncx/ncx_main.cu`（build39/40） | prep+scan 两段核：prep 按行做归一化/内积/decay，scan 用 16 lane/dv 行（`red16` 4 步规约）展开 Householder-3，scratch 用 fp16（528 halves/行）使 scan 访存减半；`direct_split` 跳过 pack/split；`g_rec` 0.054→0.033 ms/token，prefill +5.7%，`NCX_GDP_REC2=0` 回退 |
 
 另外 `ncx/ncx_iq_codec.cuh`、`ncx/ncx_kernels.cu/.hpp` 为 IQ 解码与主机端专家码表支撑改动；`ncx/ncx_serve.inc` 增加由 `NCX_DHOST` 控制的剖析输出（默认关闭，不影响运行）。
 
@@ -59,10 +61,10 @@ systemctl restart strata-nemochonk-iq3s
 ```bash
 # 在基线提交上（必须是 3cc82e5a4 或与该版本 nemochonk 目录一致）
 git checkout 3cc82e5a4
-git am /path/to/x99_ncx_opt_build37.patch      # 保留完整提交说明
+git am /path/to/x99_ncx_opt_build40.patch      # 保留完整提交说明
 # 若只想应用改动、不生成提交：
-git apply --check /path/to/x99_ncx_opt_build37.patch
-git apply /path/to/x99_ncx_opt_build37.patch
+git apply --check /path/to/x99_ncx_opt_build40.patch
+git apply /path/to/x99_ncx_opt_build40.patch
 ```
 
 > 补丁文件带 `From <sha> Mon Sep 17 ...` 邮件头与提交信息，因此 `git am` 可直接用；若你从 GitHub 网页下载的是纯 diff，请用 `git apply`。
@@ -70,7 +72,7 @@ git apply /path/to/x99_ncx_opt_build37.patch
 ### 方式 C：从本分支重新导出补丁
 
 ```bash
-git format-patch -1 HEAD --stdout > x99_ncx_opt_build37.patch
+git format-patch -1 HEAD --stdout > x99_ncx_opt_build40.patch
 ```
 
 ### 硬件与环境建议（非必需前提）
@@ -86,6 +88,11 @@ git format-patch -1 HEAD --stdout > x99_ncx_opt_build37.patch
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `NCX_MQA_SPLIT` | `2` | DSA MQA prefill 的 split-KV 份数；`0` 退回旧版可移植 kernel，`2` / `4` 为并行切分。68/72 SM 实测 `2` 最优 |
+| `NCX_MQA_DENSE` | `1` | DSA MQA prefill 稠密因果注意力（cuBLAS fp16 Tensor Core）；`0` 回退原 split 内核 |
+| `NCX_MQA_DENSE_MAXKV` | `4096` | 启用稠密路径的最大 kv 长度 |
+| `NCX_MQA_DENSE_CHUNK` | `64` | 稠密路径的 token 分块大小 |
+| `NCX_GDP_REC2` | `1` | GDP prefill 递推 v2（fp16 scratch）；`0` 回退原 `nc_gdp_recurrence` |
+| `NCX_GDP_CHK` | 未设置 | 设为 `1` 时每个 GDP 层同时跑原核与新核并打印 `[gdp-chk] max/mean` 数值比对（仅调试） |
 | `NCX_IQ_TC75` | `1` | 启用 sm_75 INT8 IMMA 专家 prefill kernel；置 `0` 关闭以做对照 |
 | `NCX_IQ_TC75_DEC` | `0` | 实验项：在 decode 端尝试 TC75 路径 |
 | `NCX_IQ_FULL` | `1` | 启用完整在线 IQ 解码路径；置 `0` 退回轻量路径 |
@@ -106,8 +113,10 @@ git format-patch -1 HEAD --stdout > x99_ncx_opt_build37.patch
 | 原版 0.1.96 + 140 W，未解锁 | 828.5 | 105.2 |
 | 本补丁 + 68 SM + 原厂 Tensor，300 W | ~2958 | ~141 |
 | 本补丁 + 72 SM + Tensor 解锁，300 W | ~3010–3075 | ~140–146 |
+| 本补丁（build38–40）+ 72 SM + Tensor 解锁，200 W | **~3286** | **~133** |
+| 本补丁（build38）+ 72 SM + Tensor 解锁，300 W | ~3350–3450（预计） | ~140–146 |
 
-收益拆解：绝大部分 prefill 提升来自本补丁的源码内核优化；Tensor 速率解锁（底层 FP16 GEMM 40.2 → 65.0 TFLOPS，+62%）额外贡献端到端 prefill **+7.7%**；68 → 72 SM 开核额外贡献 **+2.6%**。已实测 `NCX_MQA_SPLIT=2/3/4`，在 72 SM 下默认 `2` 仍最优，无需因开核重新调参。
+收益拆解：绝大部分 prefill 提升来自本补丁的源码内核优化；Tensor 速率解锁（底层 FP16 GEMM 40.2 → 65.0 TFLOPS，+62%）额外贡献端到端 prefill **+7.7%**；68 → 72 SM 开核额外贡献 **+2.6%**。已实测 `NCX_MQA_SPLIT=2/3/4`，在 72 SM 下默认 `2` 仍最优，无需因开核重新调参。 build38–40 新增项均做了内核级数值校验：DSA dense 路径 `maxabs ≤ 0.0625`、`meanabs ≈ 5e-5`；GDP v2 fp16 scratch 32 层全覆盖 `worst max = 0.0039`、`worst mean = 1.1e-6`（bf16 输出 ULP 级）。200 W 档下 build38–40 合计将 prefill 从 ~2730 提升到 ~3286 tok/s。
 
 ## 六、适用边界与许可
 
@@ -124,8 +133,8 @@ git format-patch -1 HEAD --stdout > x99_ncx_opt_build37.patch
 Speed optimizations for Strata's native `nemochonk` engine running **GSQ-RCO-IQ3_S** GGUF models (validated with `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf`) on **NVIDIA RTX 2080 Ti and GeForce 20-series (Turing, sm_75)** GPUs.
 
 - Base commit: `3cc82e5a4` (terminal v0.2.44 / engine 0.1.96).
-- Scope: **11 files under `engine/src/nemochonk/`, +1135 / -42 lines**. No third-party tensor library, no model format change, numerically identical outputs.
-- Branch: `nemochonk-sm75-prefill-opt`; patch: `x99_ncx_opt_build37.patch`.
+- Scope: **11 files under `engine/src/nemochonk/`, +1606 / -47 lines**. No third-party tensor library, no model format change; all reductions stay fp32 and changes are kernel-level numerically verified (max abs diff at bf16 output ULP level).
+- Branch: `nemochonk-sm75-prefill-opt`; patch: `x99_ncx_opt_build40.patch`.
 
 ## 2. Design and rationale
 
@@ -144,6 +153,8 @@ The central idea is to **fuse on-the-fly IQ decoding with INT8 matrix multiply i
 | 3 | **GDP recurrence unrolling** | `nc_kernels.cu` (+127 lines) | Algebraically equivalent unrolling of the GDP recurrence to cut per-token kernel launches and syncs |
 | 4 | **Decode GEMV fast path** | `ncx/ncx_iq_trunk.cuh` | Dedicated GEMV path for low-token decode trunk projection |
 | 5 | **Device-side early expert dispatch for peer_pool** | `ncx/ncx_main.cu`, `ncx/ncx_peer.cu/.hpp` | Reuse the resident-expert table (`pp.early` / `d_tab_all`) so resident experts start on the GPU while the host queues mixer/shared experts and handles missing experts later; fewer `sync_wait` stalls, identical reduction |
+| 6 | **DSA MQA dense causal prefill (Tensor Core)** | `ncx/ncx_dsa_prefill.cuh`, `ncx/ncx_kernels.cu`, `ncx/ncx_main.cu` (build38, +190 lines) | For tokens with `kv_len <= 4096`, runs `S=Q·Kᵀ -> softmax + sparse mask -> O=P·V` on cuBLAS fp16 Tensor Cores (fp32 accumulate), scattering indexer top-k ids into a 0/1 mask so sparse semantics stay exact; +12.4% long-context prefill, `NCX_MQA_DENSE=0` falls back |
+| 7 | **GDP prefill recurrence v2 (fp16 scratch)** | `ncx/ncx_kernels.cu`, `ncx/ncx_kernels.hpp`, `ncx/ncx_main.cu` (build39/40) | Two-kernel prep+scan: prep normalizes rows and precomputes inner products/decay; scan uses 16 lanes per dv row (`red16` 4-step reduction) with unrolled Householder-3; fp16 scratch (528 halves/row) halves scan traffic; `direct_split` skips pack/split; `g_rec` 0.054 -> 0.033 ms/token, +5.7% prefill, `NCX_GDP_REC2=0` falls back |
 
 Supporting edits live in `ncx/ncx_iq_codec.cuh`, `ncx/ncx_kernels.cu/.hpp`, and optional `NCX_DHOST`-gated profiling in `ncx/ncx_serve.inc`.
 
@@ -170,16 +181,16 @@ The binary is `build/ncx`. If Strata loads the engine via its component director
 
 ```bash
 git checkout 3cc82e5a4
-git am /path/to/x99_ncx_opt_build37.patch      # keeps the commit message
+git am /path/to/x99_ncx_opt_build40.patch      # keeps the commit message
 # or apply without committing:
-git apply --check /path/to/x99_ncx_opt_build37.patch
-git apply /path/to/x99_ncx_opt_build37.patch
+git apply --check /path/to/x99_ncx_opt_build40.patch
+git apply /path/to/x99_ncx_opt_build40.patch
 ```
 
 ### Option C: Regenerate the patch from this branch
 
 ```bash
-git format-patch -1 HEAD --stdout > x99_ncx_opt_build37.patch
+git format-patch -1 HEAD --stdout > x99_ncx_opt_build40.patch
 ```
 
 ### Hardware notes (optional, not prerequisites)
@@ -195,6 +206,11 @@ All optional; leaving them unset uses the recommended defaults.
 | Variable | Default | Purpose |
 |---|---|---|
 | `NCX_MQA_SPLIT` | `2` | DSA MQA split-KV count; `0` = legacy portable kernel, `2` / `4` = split factors. `2` measured best on 68/72 SM |
+| `NCX_MQA_DENSE` | `1` | Dense causal DSA MQA prefill on cuBLAS fp16 Tensor Cores; `0` falls back to the split kernel |
+| `NCX_MQA_DENSE_MAXKV` | `4096` | Max kv length using the dense path |
+| `NCX_MQA_DENSE_CHUNK` | `64` | Token chunk size for the dense path |
+| `NCX_GDP_REC2` | `1` | GDP prefill recurrence v2 (fp16 scratch); `0` falls back to the original `nc_gdp_recurrence` |
+| `NCX_GDP_CHK` | unset | When `1`, runs both old and new GDP kernels per layer and prints `[gdp-chk] max/mean` comparison (debug only) |
 | `NCX_IQ_TC75` | `1` | Enable sm_75 INT8 IMMA expert prefill kernel; `0` disables for A/B testing |
 | `NCX_IQ_TC75_DEC` | `0` | Experimental: TC75 path on the decode side |
 | `NCX_IQ_FULL` | `1` | Full on-the-fly IQ decode path; `0` = lightweight path |
@@ -215,6 +231,7 @@ Platform: 2× RTX 2080 Ti 22G (sm_75, 72 SM + Tensor-rate unlock, 300 W), `NemoC
 | Stock 0.1.96 + 140 W, no unlock | 828.5 | 105.2 |
 | This patch + 68 SM + stock Tensor, 300 W | ~2958 | ~141 |
 | This patch + 72 SM + Tensor unlock, 300 W | ~3010–3075 | ~140–146 |
+| This patch (build38–40) + 72 SM + Tensor unlock, 200 W | **~3286** | **~133** |
 
 Most of the prefill gain comes from the source kernels themselves. Tensor-rate unlock (cuBLAS FP16 GEMM 40.2 -> 65.0 TFLOPS, +62%) adds **+7.7%** end-to-end prefill; 68 -> 72 SM adds **+2.6%**. `NCX_MQA_SPLIT` 2/3/4 was re-tested on 72 SM and the default `2` remains best — no retuning is needed after unlocking.
 

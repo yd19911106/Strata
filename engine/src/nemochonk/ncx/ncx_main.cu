@@ -775,6 +775,10 @@ struct Engine {
     bf16 *d_gdp_fused = nullptr, *d_gdp_q = nullptr, *d_gdp_k = nullptr, *d_gdp_v = nullptr, *d_gdp_qc = nullptr, *d_gdp_kc = nullptr,
          *d_gdp_vc = nullptr, *d_gdp_gate = nullptr, *d_gdp_decay = nullptr, *d_gdp_beta = nullptr, *d_gdp_o = nullptr, *d_gdp_onorm = nullptr;
     void* d_gdp_wy = nullptr;
+    float* d_gdp_prep = nullptr;      // build39: GDP recurrence v2 scratch (Tmax * GDP_HEADS * 520 floats)
+    bf16* d_gdp_chk_out = nullptr;    // build39: NCX_GDP_CHK buffers
+    bf16* d_gdp_chk_state = nullptr;
+    float* d_gdp_chk_stat = nullptr;
     // sp-pp-trunk: tokens per WY-prefill call. The call costs ~0.15 ms of mostly launch / latency per 32-token chunk batch, so a 64-token workspace made a
     // 2048-token chunk 32 calls per GDP layer (20% of the 4090 prefill); a bigger workspace (9.3 MB per 32 tokens) cuts the calls. NCX_WY_SUB=<tokens> overrides.
     int wy_sub() const {
@@ -1224,10 +1228,13 @@ struct Engine {
         const size_t c32_cap = (xs.h ? (size_t)Tcap * TOPK * IDIM : c32_elems);
         if (!f16tc || !a16 || !c32 || !wscr || M > Tcap || w.K > 12288 || (w.K & 7)) return false;
         __half* w16 = reinterpret_cast<__half*>(wscr);
+        pmark("t_in");
         if (w.is_iq()) ncx::launch_decode_iq_h(w.code, w.raw, w.N, w.K, w16, st);
         else if (w.is_qsub()) ncx::launch_dequant_qsub_h(w.code, w.raw, w.hi, w.sd, w.su, w.N, w.K, w.fwht, w16, st);
         else ncx::launch_dequant_q8_h(w.q, w.sc, w.N, w.K, w.fwht, w16, st);
+        pmark("t_deq");
         ncx::launch_bf16_to_h(x, a16, (size_t)M * w.K, st);
+        pmark("t_act");
         cublasSetStream(cb, st);
         const float one = 1.0f, zero = 0.0f;
         const int nsl = (int)std::min<size_t>((size_t)w.N, (c32_cap / (size_t)M) & ~(size_t)7);
@@ -1235,9 +1242,11 @@ struct Engine {
             const int nn = std::min(nsl, w.N - n0);
             const cublasStatus_t s = cublasGemmEx(cb, CUBLAS_OP_T, CUBLAS_OP_N, nn, M, w.K, &one, w16 + (size_t)n0 * w.K, CUDA_R_16F, w.K, a16, CUDA_R_16F, w.K, &zero,
                                                   c32, CUDA_R_32F, nn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            pmark("t_gemm");
             if (s != CUBLAS_STATUS_SUCCESS) { std::fprintf(stderr, "[ncx] fp16 trunk GEMM failed (%d)\n", (int)s); std::exit(2); }
             if (yb) ncx::launch_slice_out_bf16(c32, M, nn, w.N, n0, yb, st);
             else ncx::launch_slice_out_f32(c32, M, nn, w.N, n0, yf, st);
+            pmark("t_out");
         }
         return true;
 #endif
@@ -2085,6 +2094,15 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
     setup_experts();
     reset();
+    if (Tmax > 8) {
+        if (cudaMalloc(&d_gdp_prep, (size_t)Tmax * GDP_HEADS * 520 * sizeof(float)) != cudaSuccess) d_gdp_prep = nullptr;
+        if (std::getenv("NCX_GDP_CHK")) {
+            const size_t stb = (size_t)GDP_HEADS * GDP_V * GDP_QK * sizeof(float);
+            if (cudaMalloc(&d_gdp_chk_out, (size_t)Tmax * DG * sizeof(bf16)) != cudaSuccess) d_gdp_chk_out = nullptr;
+            if (cudaMalloc(&d_gdp_chk_state, stb) != cudaSuccess) d_gdp_chk_state = nullptr;
+            if (cudaMalloc(&d_gdp_chk_stat, 2 * sizeof(float)) != cudaSuccess) d_gdp_chk_stat = nullptr;
+        }
+    }
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
 #if defined(STRATA_USE_HIP)
@@ -4894,6 +4912,10 @@ void Engine::reset() {
 void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     Gdp& g = l.gdp;
     pmark("g_pre");
+    static const bool gdp_fast_e = !std::getenv("NCX_GDP_FAST") || std::atoi(std::getenv("NCX_GDP_FAST")) != 0;
+    static const bool no_wy_e = std::getenv("NCX_NO_WY") != nullptr;
+    const bool rec_e = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
+    const bool direct_split = g.split_in && T > 1 && !(gdp_fast_e && !no_wy_e && !rec_e && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3);
     auto run_in = [&](bf16* dst) {
         if (g.split_in) {
             static const bool gdp6_on = !std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0;
@@ -4918,7 +4940,9 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[3], d_normed, T, d_gdp_gate);
                 qlin(g.w_in_parts[4], d_normed, T, d_gdp_decay);
                 qlin(g.w_in_parts[5], d_normed, T, d_gdp_beta);
-                ncx::launch_pack_6_bf16(d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, dst, T, st);
+                pmark("g_pk0");
+                if (!direct_split) ncx::launch_pack_6_bf16(d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, dst, T, st);
+                pmark("g_pack");
             }
         } else {
             qlin(g.w_in, d_normed, T, dst);
@@ -4971,12 +4995,14 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         pg = pv + DV;
         pd = pg + DG;
         pb = pd + DD;
-    } else {
+    } else if (!direct_split) {
         if (!d_gdp_q || !d_gdp_k || !d_gdp_v || !d_gdp_gate || !d_gdp_decay || !d_gdp_beta) {
             std::fprintf(stderr, "[ncx] FATAL: GDP split scratch unavailable for T=%d (pp_on=%d)\n", T, pp_on ? 1 : 0);
             std::exit(2);
         }
+        pmark("g_sp0");
         nc_split_6_bf16(d_gdp_fused, d_gdp_q, DQ, d_gdp_k, DK, d_gdp_v, DV, d_gdp_gate, DG, d_gdp_decay, DD, d_gdp_beta, DB, T, st);
+        pmark("g_split");
     }
 #if !defined(STRATA_USE_HIP)
     if (gdp_fuse && T == 1 && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
@@ -5000,8 +5026,32 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
     const bool use_wy = (T >= 32) && !rec && !no_wy && acfg.gdp_wy && d_gdp_wy != nullptr;
     if (!use_wy || !nc_gdp_wy_prefill(cb, d_gdp_wy, gdp_wy_bytes, d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm,
                                       d_gdp_o, T, GDP_HEADS, -1e30f, st, false, false)) {
-        nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
-                          -1e30f, st, rec ? g.ssm_hist : nullptr, false, false);
+        static const bool rec2_on = !std::getenv("NCX_GDP_REC2") || std::atoi(std::getenv("NCX_GDP_REC2")) != 0;
+        if (rec2_on && d_gdp_prep != nullptr && T > 8 && T <= Tmax && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3) {
+            if (d_gdp_chk_out && d_gdp_chk_state && d_gdp_chk_stat) {
+                const size_t stb = (size_t)GDP_HEADS * GDP_V * GDP_QK * sizeof(float);
+                CK(cudaMemcpyAsync(d_gdp_chk_state, g.ssm, stb, cudaMemcpyDeviceToDevice, st));
+                nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_chk_out, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
+                                  -1e30f, st, nullptr, false, false);
+                CK(cudaMemcpyAsync(g.ssm, d_gdp_chk_state, stb, cudaMemcpyDeviceToDevice, st));
+                ncx::launch_gdp_rec2(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, d_gdp_prep,
+                                     T, GDP_HEADS, GDP_V, -1e30f, false, st);
+                CK(cudaMemsetAsync(d_gdp_chk_stat, 0, 2 * sizeof(float), st));
+                ncx::launch_gdp_cmp(d_gdp_o, d_gdp_chk_out, T * DG, d_gdp_chk_stat, st);
+                float hst[2] = {0.0f, 0.0f};
+                CK(cudaMemcpyAsync(hst, d_gdp_chk_stat, 2 * sizeof(float), cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                std::fprintf(stderr, "[gdp-chk] T=%d max=%.6g mean=%.6g\n", T, (double)hst[0], (double)hst[1] / (double)((size_t)T * DG));
+            } else {
+                ncx::launch_gdp_rec2_prep(d_gdp_qc, d_gdp_kc, pd, pb, g.A_log, g.dt_bias, d_gdp_prep, T, GDP_HEADS, -1e30f, false, st);
+                pmark("r2_prep");
+                ncx::launch_gdp_rec2_scan(d_gdp_vc, d_gdp_prep, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_V, st);
+                pmark("r2_scan");
+            }
+        } else {
+            nc_gdp_recurrence(d_gdp_qc, d_gdp_kc, d_gdp_vc, pd, pb, g.A_log, g.dt_bias, g.ssm, d_gdp_o, T, GDP_HEADS, GDP_QK, GDP_V, GDP_HH,
+                              -1e30f, st, rec ? g.ssm_hist : nullptr, false, false);
+        }
     }
     pmark("g_rec");
     nc_gdp_o_norm_gated(d_gdp_o, pg, g.o_norm, d_gdp_onorm, T, GDP_HEADS, GDP_V, EPS, st);
@@ -5057,7 +5107,10 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
     pmark("dsa_idx");
     if (sub_cb) { sub_cb("dsa_q", d_dsa_q, (size_t)T * ATT_HEADS * ATT_HD * 2); sub_cb("idx_scoresW", d_idx_w, (size_t)T * IDX_HEADS * 2); if (sparse) { sub_cb("idx_topk", d_idx_topk, (size_t)T * DSA_TOPK * 4); } }
     static const bool mqa_wr = !std::getenv("NCX_MQA_WR") || std::atoi(std::getenv("NCX_MQA_WR")) != 0;
-    if (!(mqa_wr && kv_type == NcKvType::BF16 && T > 8 && ncx::launch_mqa_prefill_whole_row(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, nc_device_sm_version(0), st))) {
+    const bool mqa_ok = mqa_wr && kv_type == NcKvType::BF16 && T > 8;
+    int mqa_done = 0;
+    if (mqa_ok) mqa_done = ncx::launch_mqa_prefill_dense((void*)cb, d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sparse, DSA_TOPK, d_dsa_o, p0, T, ATT_HEADS, st);
+    if (!(mqa_ok && mqa_done == T) && !(mqa_ok && ncx::launch_mqa_prefill_whole_row(d_dsa_q + (size_t)mqa_done * ATT_HEADS * ATT_HD, (const bf16*)d.kc, (const bf16*)d.vc, sparse ? sparse + (size_t)mqa_done * DSA_TOPK : nullptr, DSA_TOPK, d_dsa_o + (size_t)mqa_done * ATT_HEADS * ATT_HD, p0 + mqa_done, T - mqa_done, ATT_HEADS, nc_device_sm_version(0), st))) {
         const size_t need_split_slots = (T <= 8) ? (size_t)T * 32 : ((T <= 16 && p0 + T >= 512) ? (size_t)T * 4 : (size_t)T);
         if (!d_split_o || !d_split_ml || need_split_slots > split_slots_cap) {
             std::fprintf(stderr, "[ncx] FATAL: MQA fallback split scratch insufficient (T=%d, p0=%d, pp_on=%d, need=%zu, cap=%zu, ptrs=%p/%p)\n",
