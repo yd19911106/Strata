@@ -393,6 +393,7 @@ from serve import nemochonk_kind  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
 from serve import nemochonk_images  # noqa: E402
 from serve import vlm_offload  # noqa: E402  # 8080 图片先转发 8081 识图
+from serve import audio_offload  # noqa: E402  # 8080 语音先转文字（本机 faster-whisper sidecar）
 from serve import muse_kind  # noqa: E402
 from serve import muse_dialect  # noqa: E402
 from serve import dsv41_kind  # noqa: E402
@@ -11563,6 +11564,9 @@ def make_handler(svc: Service):
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
+            if path in ("/v1/audio/transcriptions", "/v1/audio/translations"):
+                self._audio(path)
+                return
             if path == "/api/gpu-oc":
                 body = self._body()
                 if not self._own_page("GPU power and clock limits can be changed"):
@@ -12266,8 +12270,52 @@ def make_handler(svc: Service):
             except Exception:                                # no silent end: the client would take it for a whole answer
                 self._chat_failed(self._stream_crashed())
 
+        def _audio(self, path):
+            """POST /v1/audio/transcriptions | /v1/audio/translations：本地 ASR sidecar（serve/audio_offload.py）。
+            multipart/form-data（OpenAI 客户端：file / language / prompt / response_format）或裸音频 body。"""
+            task = "translate" if path.endswith("/translations") else "transcribe"
+            body = self._body()
+            ctype = self.headers.get("Content-Type") or ""
+            if ctype.lower().startswith("multipart/form-data"):
+                fields = audio_offload.parse_multipart(ctype, body)
+                data = fields.get("file") or fields.get("audio") or b""
+                if not data:
+                    raise ValueError("audio: the multipart form needs a 'file' part")
+                fmt = audio_offload.fmt_of(data, audio_offload.text_field(fields.get("filename")) or "")
+                language = audio_offload.text_field(fields.get("language"))
+                prompt = audio_offload.text_field(fields.get("prompt"))
+                out_fmt = (audio_offload.text_field(fields.get("response_format")) or "json").lower()
+                model = audio_offload.text_field(fields.get("model")) or ""
+            else:
+                q = parse_qs(urlsplit(self.path).query)
+                data = body
+                if not data:
+                    raise ValueError("audio: empty body")
+                fmt = audio_offload.fmt_of(data, self.headers.get("X-Audio-Format") or "")
+                language = (q.get("language") or [None])[0]
+                prompt = (q.get("prompt") or [None])[0]
+                out_fmt = ((q.get("response_format") or ["json"])[0]).lower()
+                model = (q.get("model") or [""])[0] or ""
+            res = audio_offload.transcribe_full(data, fmt=fmt, language=language, prompt=prompt, task=task)
+            text = res.get("text") or ""
+            if out_fmt == "text":
+                out = text.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+                return
+            if out_fmt == "verbose_json":
+                self._json(200, {"task": task, "language": res.get("language"), "duration": res.get("duration"),
+                                 "text": text, "segments": res.get("segments") or [],
+                                 "model": model or audio_offload.MODEL_NAME})
+                return
+            self._json(200, {"text": text})
+
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            audio_offload.offload_request(req)               # 语音输入：input_audio -> 文字（serve/audio_offload.py），无音频零开销
             if req.get("grammar") is not None:                # #10623: native engines have no GBNF grammar decoder; refuse loudly instead of silently generating unconstrained text
                 raise ValueError("grammar is not supported; use response_format with json_object or json_schema instead")
             ck = req.get("prompt_cache_key")                  # OpenAI: a string the client groups requests by: checked and otherwise ignored (a slot is chosen by what it holds of the prompt, never by a key)
@@ -12742,6 +12790,7 @@ def make_handler(svc: Service):
             asked_thinking = (req.get("thinking") is not None or bool(raw_effort)
                               or req.get("reasoning_budget_tokens") is not None)
             req = svc.with_shared(req, "anthropic")
+            audio_offload.offload_request(req)               # 语音输入 -> 文字（serve/audio_offload.py）
             req = {k: v for k, v in req.items() if k != "prompt_cache_key"}      # accepted and ignored on this route
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked)
             self._no_local_images(messages)
