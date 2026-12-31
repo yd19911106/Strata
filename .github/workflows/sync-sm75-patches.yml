@@ -1,0 +1,78 @@
+name: Sync sm75 patches with upstream
+
+on:
+  schedule:
+    # daily 03:17 China Standard Time (19:17 UTC)
+    - cron: "17 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-sm75-patches
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'yd19911106/Strata'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure git
+        run: |
+          git config user.name "sm75-sync-bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Niko1221/Strata.git || true
+
+      - name: Sync latest upstream tag with sm75 patches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PATCH_BASE_TAG: v0.2.47
+          PATCH_BRANCH: nemochonk-sm75-v247
+          TARGET_BRANCH: nemochonk-sm75-latest
+        run: |
+          set -euo pipefail
+          git fetch upstream --tags --force
+          git fetch origin "+refs/heads/${PATCH_BRANCH}:refs/remotes/origin/${PATCH_BRANCH}" --force
+          git fetch origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" --force || true
+
+          LATEST=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
+          echo "Latest upstream tag: ${LATEST}"
+
+          if git rev-parse -q --verify "refs/remotes/origin/${TARGET_BRANCH}" >/dev/null 2>&1 \
+             && git merge-base --is-ancestor "${LATEST}" "refs/remotes/origin/${TARGET_BRANCH}"; then
+            echo "${TARGET_BRANCH} is already based on ${LATEST}; nothing to do."
+            exit 0
+          fi
+
+          git rev-parse -q --verify "refs/tags/${PATCH_BASE_TAG}" >/dev/null
+          PATCHES=$(git rev-list --reverse "${PATCH_BASE_TAG}..refs/remotes/origin/${PATCH_BRANCH}")
+          echo "Patch commits:"
+          echo "${PATCHES}"
+
+          git checkout -B "${TARGET_BRANCH}" "refs/tags/${LATEST}"
+
+          for c in ${PATCHES}; do
+            if ! git cherry-pick "$c"; then
+              git cherry-pick --abort || true
+              TITLE="[sm75-sync] Patch set does not apply cleanly to ${LATEST}"
+              if ! gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq '.[].number' | grep -q .; then
+                gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "The automatic sm75 patch sync failed while cherry-picking ${c} onto upstream tag ${LATEST}.
+
+          Please rebase the ${PATCH_BRANCH} branch manually onto ${LATEST}, resolve the conflicts, and push the updated patch branch. The next workflow run will then rebuild ${TARGET_BRANCH}.
+
+          Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              fi
+              exit 1
+            fi
+          done
+
+          git log --oneline -n 6
+          git push origin "HEAD:refs/heads/${TARGET_BRANCH}" --force
