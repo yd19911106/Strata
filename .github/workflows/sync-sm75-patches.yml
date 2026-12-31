@@ -1,4 +1,4 @@
-name: Sync sm75 patches with upstream
+name: Sync sm75 engine and local terminal patches with upstream
 
 on:
   schedule:
@@ -31,48 +31,72 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git remote add upstream https://github.com/Niko1221/Strata.git || true
 
-      - name: Sync latest upstream tag with sm75 patches
+      - name: Sync latest upstream tag with engine and terminal patches
         env:
           GH_TOKEN: ${{ github.token }}
-          PATCH_BASE_TAG: v0.2.47
-          PATCH_BRANCH: nemochonk-sm75-v247
-          TARGET_BRANCH: nemochonk-sm75-latest
+          ENGINE_BASE_TAG: v0.2.47
+          ENGINE_PATCH_BRANCH: nemochonk-sm75-v247
+          ENGINE_TARGET_BRANCH: nemochonk-sm75-latest
+          TERM_BASE_TAG: v0.2.47
+          TERM_PATCH_BRANCH: terminal-local-v247
+          TERM_TARGET_BRANCH: strata-local-latest
         run: |
           set -euo pipefail
+
           git fetch upstream --tags --force
-          git fetch origin "+refs/heads/${PATCH_BRANCH}:refs/remotes/origin/${PATCH_BRANCH}" --force
-          git fetch origin "+refs/heads/${TARGET_BRANCH}:refs/remotes/origin/${TARGET_BRANCH}" --force || true
+          git fetch origin "+refs/heads/${ENGINE_PATCH_BRANCH}:refs/remotes/origin/${ENGINE_PATCH_BRANCH}" --force
+          git fetch origin "+refs/heads/${TERM_PATCH_BRANCH}:refs/remotes/origin/${TERM_PATCH_BRANCH}" --force
+          git fetch origin "+refs/heads/${ENGINE_TARGET_BRANCH}:refs/remotes/origin/${ENGINE_TARGET_BRANCH}" --force || true
+          git fetch origin "+refs/heads/${TERM_TARGET_BRANCH}:refs/remotes/origin/${TERM_TARGET_BRANCH}" --force || true
 
           LATEST=$(git tag -l 'v*' --sort=-v:refname | head -n 1)
           echo "Latest upstream tag: ${LATEST}"
+          ENGINE_PATCHES=$(git rev-list --reverse "${ENGINE_BASE_TAG}..refs/remotes/origin/${ENGINE_PATCH_BRANCH}")
+          TERM_PATCHES=$(git rev-list --reverse "${TERM_BASE_TAG}..refs/remotes/origin/${TERM_PATCH_BRANCH}")
+          ENGINE_CNT=$(echo "${ENGINE_PATCHES}" | wc -l)
+          TERM_TOTAL=$(( ENGINE_CNT + $(echo "${TERM_PATCHES}" | wc -l) ))
+          echo "Engine patch commits (${ENGINE_CNT}):"; echo "${ENGINE_PATCHES}"
+          echo "Terminal patch commits:"; echo "${TERM_PATCHES}"
 
-          if git rev-parse -q --verify "refs/remotes/origin/${TARGET_BRANCH}" >/dev/null 2>&1 \
-             && git merge-base --is-ancestor "${LATEST}" "refs/remotes/origin/${TARGET_BRANCH}"; then
-            echo "${TARGET_BRANCH} is already based on ${LATEST}; nothing to do."
+          synced() {
+            local branch="$1" want="$2"
+            git rev-parse -q --verify "refs/remotes/origin/${branch}" >/dev/null 2>&1 || return 1
+            git merge-base --is-ancestor "${LATEST}" "refs/remotes/origin/${branch}" || return 1
+            [ "$(git rev-list --count "${LATEST}..refs/remotes/origin/${branch}")" = "${want}" ]
+          }
+
+          if synced "${ENGINE_TARGET_BRANCH}" "${ENGINE_CNT}" && synced "${TERM_TARGET_BRANCH}" "${TERM_TOTAL}"; then
+            echo "Both branches are already synced to ${LATEST}; nothing to do."
             exit 0
           fi
 
-          git rev-parse -q --verify "refs/tags/${PATCH_BASE_TAG}" >/dev/null
-          PATCHES=$(git rev-list --reverse "${PATCH_BASE_TAG}..refs/remotes/origin/${PATCH_BRANCH}")
-          echo "Patch commits:"
-          echo "${PATCHES}"
+          alert() {
+            local title="$1" body="$2"
+            if ! gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${title} in:title" --json number --jq '.[].number' | grep -q .; then
+              gh issue create --repo "${GITHUB_REPOSITORY}" --title "${title}" --body "${body}"
+            fi
+          }
 
-          git checkout -B "${TARGET_BRANCH}" "refs/tags/${LATEST}"
-
-          for c in ${PATCHES}; do
+          git checkout -B "${ENGINE_TARGET_BRANCH}" "refs/tags/${LATEST}"
+          for c in ${ENGINE_PATCHES}; do
             if ! git cherry-pick "$c"; then
               git cherry-pick --abort || true
-              TITLE="[sm75-sync] Patch set does not apply cleanly to ${LATEST}"
-              if ! gh issue list --repo "${GITHUB_REPOSITORY}" --state open --search "${TITLE} in:title" --json number --jq '.[].number' | grep -q .; then
-                gh issue create --repo "${GITHUB_REPOSITORY}" --title "${TITLE}" --body "The automatic sm75 patch sync failed while cherry-picking ${c} onto upstream tag ${LATEST}.
-
-          Please rebase the ${PATCH_BRANCH} branch manually onto ${LATEST}, resolve the conflicts, and push the updated patch branch. The next workflow run will then rebuild ${TARGET_BRANCH}.
-
-          Workflow run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
-              fi
+              alert "[sync] engine patch set does not apply cleanly to ${LATEST}" \
+                "Automatic sync failed while cherry-picking engine commit ${c} onto upstream tag ${LATEST}. Rebase ${ENGINE_PATCH_BRANCH} onto ${LATEST}, resolve conflicts, and push it; the next workflow run will rebuild both branches. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
               exit 1
             fi
           done
 
-          git log --oneline -n 6
-          git push origin "HEAD:refs/heads/${TARGET_BRANCH}" --force
+          git checkout -B "${TERM_TARGET_BRANCH}" "${ENGINE_TARGET_BRANCH}"
+          for c in ${TERM_PATCHES}; do
+            if ! git cherry-pick "$c"; then
+              git cherry-pick --abort || true
+              alert "[sync] terminal patch set does not apply cleanly to ${LATEST}" \
+                "Automatic sync failed while cherry-picking terminal commit ${c} onto upstream tag ${LATEST}. Rebase ${TERM_PATCH_BRANCH} onto ${LATEST}, resolve conflicts, and push it; the next workflow run will rebuild both branches. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+              exit 1
+            fi
+          done
+
+          git log --oneline -n 8
+          git push origin "refs/heads/${ENGINE_TARGET_BRANCH}:refs/heads/${ENGINE_TARGET_BRANCH}" --force
+          git push origin "refs/heads/${TERM_TARGET_BRANCH}:refs/heads/${TERM_TARGET_BRANCH}" --force
