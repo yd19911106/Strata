@@ -392,6 +392,7 @@ from serve import ling32_dialect  # noqa: E402
 from serve import nemochonk_kind  # noqa: E402
 from serve import nemochonk_dialect  # noqa: E402
 from serve import nemochonk_images  # noqa: E402
+from serve import vlm_offload  # noqa: E402  # 8080 图片先转发 8081 识图
 from serve import muse_kind  # noqa: E402
 from serve import muse_dialect  # noqa: E402
 from serve import dsv41_kind  # noqa: E402
@@ -6396,6 +6397,7 @@ class Service:
         self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
         self.think_eos_ban = True                     # #5839/#9245: default ON — reactively ban stop tokens for one step on mid-thinking EOS
         self.reasoning_soft_landing = False           # opt-in: a note before the budget, the wrap-up at a sentence's end
+        self.unlimited_output = os.environ.get("STRATA_UNLIMITED_OUTPUT", "").strip().lower() in ("1", "true", "yes", "on")  # ignore client max_tokens; use the remaining context
         self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
         self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
@@ -8633,6 +8635,11 @@ class Service:
         if getattr(self, "ling32", False):   # the thinking switch is always explicit (the template's own default is ON): the request's, else the config's `thinking`
             kwargs = {**kwargs, "enable_thinking": ling32_dialect.wants_thinking(kwargs)}
         fetched = self._note_unreadable_tool_images(messages, cancel, retained)
+        if getattr(self, "nemochonk", False):        # 图片交给 8081 的 Qwen3-VL-2B 转写，Nano 只收文本
+            try:
+                vlm_offload.offload_images(messages, cancel=cancel)
+            except Exception as e:  # noqa: BLE001
+                print(f"[strata] vlm-offload: skipped ({type(e).__name__}: {e})", flush=True)
         keep_hist = (kwargs.get("preserve_thinking") is not False and kwargs.get("preserve_reasoning") is not False
                      and kwargs.get("preserved_thinking") is not False)
         # #11459: internal MCP rounds reuse the request event and do not always pass req.
@@ -8790,6 +8797,8 @@ class Service:
                 else 0
             )
             eff_fit_room = max(1, room - hy4_canon_pad) if room >= 1 else room
+            if self.unlimited_output:
+                max_new = None
             if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
                 if room < 1:
                     # A prompt refused for the context is not kept (#567): the client cannot resend it unchanged.  The
@@ -11387,6 +11396,29 @@ def make_handler(svc: Service):
                         cfg = None
                     self._json(*expert_heat.view(cfg))
                 return
+            if path == "/api/gpu-oc":
+                if self._authorized():
+                    try:
+                        from serve import gpu_oc
+                        if self.command == "POST":
+                            body = self._body()
+                            if not self._own_page("GPU power and clock limits can be changed"):
+                                return
+                            req = json.loads(body or b"{}")
+                            self._json(200, gpu_oc.apply(req))
+                        else:
+                            self._json(200, gpu_oc.snapshot())
+                    except Exception as _e:
+                        self._json(200, {"error": str(_e)})
+                return
+            if path == "/api/hw":
+                if self._authorized():
+                    try:
+                        from serve import hwmon_collector
+                        self._json(200, hwmon_collector.snapshot())
+                    except Exception as _e:
+                        self._json(200, {"error": str(_e)})
+                return
             if path == "/settings":
                 if self._authorized():
                     self._json(200, {"shared": bool(svc.shared), "defaults": svc.shared})
@@ -11530,6 +11562,37 @@ def make_handler(svc: Service):
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+                return
+            if path == "/api/gpu-oc":
+                body = self._body()
+                if not self._own_page("GPU power and clock limits can be changed"):
+                    return
+                try:
+                    from serve import gpu_oc
+                    req = json.loads(body or b"{}")
+                    self._json(200, gpu_oc.apply(req))
+                except Exception as _e:
+                    self._json(200, {"error": str(_e)})
+                return
+            if path == "/api/fan":
+                # Manual fan control from the Monitor page. Own-page only, like /settings.
+                body = self._body()
+                if not self._own_page("fan speed can be changed"):
+                    return
+                try:
+                    req = json.loads(body or b"{}")
+                    import fan_control
+                    if req.get("all_auto"):
+                        result = fan_control.restore_all_auto()
+                    elif "pwm" in req:
+                        result = fan_control.apply(int(req["pwm"]),
+                                                   value=req.get("value"),
+                                                   mode=req.get("mode"))
+                    else:
+                        result = {"error": 'body must be {"pwm":N,...} or {"all_auto":true}'}
+                except Exception as e:
+                    result = {"error": str(e)}
+                self._json(200 if "error" not in result else 400, result)
                 return
             if path == "/settings":
                 self._settings()
