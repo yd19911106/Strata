@@ -103,6 +103,10 @@ class _Nvml:
         out["power"] = mw / 1000.0 if mw is not None else None
         lim = self._uint("nvmlDeviceGetEnforcedPowerLimit")
         out["power_limit"] = lim / 1000.0 if lim is not None else None
+        out["clk_sm"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(0))       # core/SM clock MHz
+        out["clk_mem"] = self._uint("nvmlDeviceGetClockInfo", ctypes.c_uint(2))      # memory clock MHz
+        out["clk_sm_max"] = self._uint("nvmlDeviceGetMaxClockInfo", ctypes.c_uint(0))
+        out["clk_mem_max"] = self._uint("nvmlDeviceGetMaxClockInfo", ctypes.c_uint(2))
         out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle (power saving)
         out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
@@ -2287,6 +2291,8 @@ class Telemetry:
                               "power_limit": r.get("power_limit"),
                               "pcie_gen": r.get("pcie_gen"), "pcie_gen_max": r.get("pcie_gen_max"),
                               "pcie_width": r.get("pcie_width"), "pcie_width_max": r.get("pcie_width_max"),
+                              "clk_sm": r.get("clk_sm"), "clk_mem": r.get("clk_mem"),
+                              "clk_sm_max": r.get("clk_sm_max"), "clk_mem_max": r.get("clk_mem_max"),
                               "pcie_rx_mb": r.get("pcie_rx_mb"), "pcie_tx_mb": r.get("pcie_tx_mb"),
                               "pcie_own_gen": r.get("pcie_own_gen"), "pcie_path": r.get("pcie_path")}
                              for (i, r), (_, reader) in zip(reads, self.gpus)]
