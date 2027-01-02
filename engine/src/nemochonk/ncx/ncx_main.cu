@@ -9476,6 +9476,15 @@ void Engine::forward(const int* ids, int T) {
     if (tp_on() && tp_rank == 0 && tp_peer) {
         tp_drain();
         tp_ids_buf.assign(ids, ids + T);
+        // TP2 + vision: rank 0 encodes the images; mirror the image-token embeddings to rank 1 before both forward.
+        if (img_active) {
+            tp_peer->img_emb = img_emb;
+            tp_peer->img_count = img_count;
+            tp_peer->img_next = img_next;
+            tp_peer->img_active = true;
+        } else {
+            tp_peer->img_active = false;
+        }
         const bool hist = record_hist;
         tp_job = tp_w->submit([this, T, hist] {
             tp_peer->forward_tp2_worker(tp_ids_buf.data(), T, hist);
@@ -10845,7 +10854,7 @@ static int ncx_main_impl(int argc, char** argv) {
         const bool env_tp_off = std::getenv("NCX_TP_AUTO") && std::atoi(std::getenv("NCX_TP_AUTO")) == 0;
         const bool user_wants_multi = (tp_arg == 2) || (tp_explicit && tp_arg == -1) || (gpus_arg == 2);
         const bool peer_or_split_explicit = (peer_dev_arg >= 0) || peer_pool_arg || (split_k > 0);
-        if (cmd_tp_ok && slots <= 1 && !peer_or_split_explicit && vision_pack.empty() && tp_arg != 1 && (!env_tp_off || user_wants_multi)) {
+        if (cmd_tp_ok && slots <= 1 && !peer_or_split_explicit && tp_arg != 1 && (!env_tp_off || user_wants_multi)) {
             int nd = 0;
             if (cudaGetDeviceCount(&nd) == cudaSuccess && nd >= 2 && tp_dev >= 0 && tp_dev < nd && tp_dev != 0) {
                 ncx::ArchInfo a0, a1;
